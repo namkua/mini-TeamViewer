@@ -1,26 +1,69 @@
-import React, { useState } from "react";
-import { Maximize, Minimize, Power } from "lucide-react";
+import React, { useState, useEffect, useRef } from "react";
+import { ArrowLeftRight, Maximize, Minimize, Power } from "lucide-react";
+
+const TRANSPORT_BADGES = {
+  webrtc: {
+    label: "🟢 WebRTC P2P (UDP)",
+    bg: "rgba(34, 197, 94, 0.16)",
+    border: "rgba(34, 197, 94, 0.4)",
+    color: "#4ade80",
+  },
+  websocket: {
+    label: "🟡 WebSocket Relay (TCP)",
+    bg: "rgba(234, 179, 8, 0.16)",
+    border: "rgba(234, 179, 8, 0.4)",
+    color: "#facc15",
+  },
+  connecting: {
+    label: "🔵 Đang nối WebRTC...",
+    bg: "rgba(56, 189, 248, 0.16)",
+    border: "rgba(56, 189, 248, 0.4)",
+    color: "#38bdf8",
+  },
+};
 
 export default function ControlHeader({
   deviceId,
   isHostOnline,
+  transportMode = "connecting",
+  webrtcSupported = true,
+  webrtcFallbackReason = null,
+  onSwitchMode,
   onDisconnect,
   onUpdateConfig,
   showHUD,
   setShowHUD
 }) {
   const [showSettings, setShowSettings] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(Boolean(document.fullscreenElement));
   const [fps, setFps] = useState(30);
   const [quality, setQuality] = useState(60);
+  const settingsRef = useRef(null);
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", handleFullscreenChange);
+  }, []);
+
+  useEffect(() => {
+    if (!showSettings) return;
+    const handleOutsideClick = (e) => {
+      if (settingsRef.current && !settingsRef.current.contains(e.target)) {
+        setShowSettings(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [showSettings]);
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
       document.documentElement.requestFullscreen().catch(() => { });
-      setIsFullscreen(true);
     } else {
       document.exitFullscreen().catch(() => { });
-      setIsFullscreen(false);
     }
   };
 
@@ -29,6 +72,11 @@ export default function ControlHeader({
     setQuality(newQuality);
     onUpdateConfig(newFps, newQuality);
   };
+
+  const badge = TRANSPORT_BADGES[transportMode] || TRANSPORT_BADGES.connecting;
+  const isWebRTCOrConnecting = transportMode === "webrtc" || transportMode === "connecting";
+  const nextMode = isWebRTCOrConnecting ? "websocket" : "webrtc";
+  const canSwitchMode = isWebRTCOrConnecting || (webrtcSupported && isHostOnline);
 
   return (
     <header style={{
@@ -42,8 +90,8 @@ export default function ControlHeader({
       zIndex: 40,
       position: "relative"
     }}>
-      {/* Cụm thông tin máy */}
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+      {/* Cụm thông tin máy & Badge chế độ mạng */}
+      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 14 }}>
           <span>Device: {deviceId}</span>
         </div>
@@ -66,10 +114,60 @@ export default function ControlHeader({
           }} />
           {isHostOnline ? "Host Online" : "Mất tín hiệu Host"}
         </div>
+
+        <div
+          title={transportMode === "websocket" && webrtcFallbackReason ? webrtcFallbackReason : badge.label}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 12,
+            fontWeight: 600,
+            padding: "3px 10px",
+            borderRadius: 12,
+            background: badge.bg,
+            border: `1px solid ${badge.border}`,
+            color: badge.color
+          }}
+        >
+          <span>{badge.label}</span>
+        </div>
       </div>
 
       {/* Cụm công cụ */}
-      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        {/* Nút Chuyển chế độ WebRTC ⇄ WebSocket */}
+        <button
+          onClick={() => onSwitchMode && onSwitchMode(nextMode)}
+          disabled={!canSwitchMode}
+          title={
+            !webrtcSupported && !isWebRTCOrConnecting
+              ? "Host chưa hỗ trợ WebRTC (thiếu aiortc/av hoặc bật --no-webrtc)"
+              : transportMode === "connecting"
+                ? "Hủy chờ WebRTC và chuyển ngay sang WebSocket Relay (TCP)"
+                : isWebRTCOrConnecting
+                  ? "Chuyển sang WebSocket Relay (TCP) để so sánh"
+                  : "Chuyển sang WebRTC P2P (UDP)"
+          }
+          style={{
+            background: "#1e293b",
+            color: !canSwitchMode ? "#64748b" : "#e2e8f0",
+            border: "1px solid #334155",
+            borderRadius: 6,
+            padding: "5px 10px",
+            fontSize: 12,
+            fontWeight: 600,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            cursor: !canSwitchMode ? "not-allowed" : "pointer",
+            opacity: !canSwitchMode ? 0.6 : 1
+          }}
+        >
+          <ArrowLeftRight size={13} />
+          <span>{isWebRTCOrConnecting ? "WebRTC ⇄ WebSocket" : "WebSocket ⇄ WebRTC"}</span>
+        </button>
+
         {/* Toggle HUD Button */}
         <button
           onClick={() => setShowHUD(!showHUD)}
@@ -90,7 +188,7 @@ export default function ControlHeader({
         </button>
 
         {/* Settings Button */}
-        <div style={{ position: "relative" }}>
+        <div ref={settingsRef} style={{ position: "relative" }}>
           <button
             onClick={() => setShowSettings(!showSettings)}
             title="Cài đặt chất lượng truyền tải"
@@ -143,7 +241,7 @@ export default function ControlHeader({
 
               <div>
                 <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#94a3b8", marginBottom: 4 }}>
-                  <span>Chất lượng JPEG:</span>
+                  <span>Chất lượng JPEG{transportMode === "webrtc" ? " (WebSocket)" : ""}:</span>
                   <span style={{ color: "#38bdf8", fontWeight: 600 }}>{quality}%</span>
                 </div>
                 <input

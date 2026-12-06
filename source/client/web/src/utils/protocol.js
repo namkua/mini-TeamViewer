@@ -38,3 +38,19 @@ export const createPingPacket = () => JSON.stringify({
   type: "PING",
   timestamp: Date.now()
 });
+
+export const createWebRTCOfferPacket = (sdp, sdpType = "offer") => JSON.stringify({
+  type: "WEBRTC_OFFER",
+  sdp,
+  sdp_type: sdpType
+});
+
+export const createWebRTCIcePacket = (candidate) => JSON.stringify({
+  type: "WEBRTC_ICE",
+  candidate
+});
+
+export const createSwitchTransportPacket = (mode) => JSON.stringify({
+  type: "SWITCH_TRANSPORT",
+  mode // "webrtc" | "websocket"
+});
