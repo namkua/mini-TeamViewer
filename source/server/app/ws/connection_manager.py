@@ -1,11 +1,90 @@
 import asyncio
+from collections import deque
 import json
 import logging
 import uuid
-from typing import Dict, Optional
+from typing import Deque, Dict, Optional
 from fastapi import WebSocket
 
 logger = logging.getLogger("relay.manager")
+
+
+class ViewerSender:
+    """Bộ gửi bất đồng bộ cho từng Web Viewer:
+    - Hàng đợi text (PONG, Signaling, trạng thái) luôn được ưu tiên gửi trước.
+    - Khe chứa ảnh nhị phân dung lượng 1 (Latest-Frame): nếu Viewer nhận chậm và có frame mới hơn,
+      frame cũ chưa gửi sẽ bị ghi đè/vứt bỏ ngay lập tức, không làm nghẽn vòng lặp nhận của Host.
+    """
+
+    def __init__(self, device_id: str, viewer_id: str, websocket: WebSocket, on_dead):
+        self.device_id = device_id
+        self.viewer_id = viewer_id
+        self.websocket = websocket
+        self._on_dead = on_dead
+        self._text_queue: Deque[str] = deque(maxlen=256)
+        self._latest_frame: Optional[bytes] = None
+        self._notify = asyncio.Event()
+        self._closed = False
+        self._task: Optional[asyncio.Task] = None
+
+    def start(self):
+        if self._task is None:
+            self._task = asyncio.create_task(self._run())
+
+    def enqueue_text(self, message: str):
+        if self._closed:
+            return
+        self._text_queue.append(message)
+        self._notify.set()
+
+    def enqueue_frame(self, frame_bytes: bytes):
+        if self._closed:
+            return
+        # Chỉ giữ duy nhất 1 frame mới nhất -> tự động loại bỏ frame cũ nếu Viewer chưa nhận kịp
+        self._latest_frame = frame_bytes
+        self._notify.set()
+
+    def clear_pending_frame(self):
+        self._latest_frame = None
+
+    def stop(self):
+        self._closed = True
+        self._latest_frame = None
+        self._text_queue.clear()
+        self._notify.set()
+        if self._task is not None and not self._task.done():
+            current = asyncio.current_task()
+            if self._task is not current:
+                self._task.cancel()
+
+    async def _run(self):
+        try:
+            while not self._closed:
+                await self._notify.wait()
+                self._notify.clear()
+
+                while not self._closed:
+                    # 1. Luôn ưu tiên xả toàn bộ gói text (PONG, WEBRTC_*, LOCAL_INPUT_ACTIVE...) trước
+                    if self._text_queue:
+                        msg = self._text_queue.popleft()
+                        await asyncio.wait_for(self.websocket.send_text(msg), timeout=2.0)
+                        continue
+
+                    # 2. Chỉ gửi 1 frame mới nhất hiện có rồi quay lại kiểm tra text_queue ngay
+                    if self._latest_frame is not None:
+                        frame = self._latest_frame
+                        self._latest_frame = None
+                        await asyncio.wait_for(self.websocket.send_bytes(frame), timeout=2.0)
+                        continue
+
+                    break
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            if not self._closed:
+                logger.warning(f"Sender failed for viewer {self.viewer_id} of {self.device_id}: {e}")
+                self._closed = True
+                await self._on_dead(self.device_id, self.viewer_id)
 
 
 class RemoteSessionRoom:
@@ -14,6 +93,7 @@ class RemoteSessionRoom:
         self.device_id: str = device_id
         self.host_ws: WebSocket | None = None
         self.viewers: Dict[str, WebSocket] = {}
+        self.viewer_senders: Dict[str, ViewerSender] = {}
         self.viewer_modes: Dict[str, str] = {}
         self.host_capabilities: Optional[dict] = None
 
@@ -85,19 +165,19 @@ class ConnectionManager:
         await websocket.accept()
         room = self._get_or_create_room(device_id)
         viewer_id = str(uuid.uuid4())
+        sender = ViewerSender(device_id, viewer_id, websocket, self._remove_viewer_and_notify)
         room.viewers[viewer_id] = websocket
+        room.viewer_senders[viewer_id] = sender
         room.viewer_modes[viewer_id] = "connecting"
         logger.info(f"[VIEWER_CONNECTED] Viewer {viewer_id} joined device {device_id}. Total viewers: {len(room.viewers)}")
 
-        # Gửi định danh viewer_id, trạng thái hiện tại của host, và capabilities (nếu có)
+        # Gửi định danh viewer_id, trạng thái hiện tại của host, và capabilities (nếu có) theo đúng thứ tự
         host_status = "online" if room.host_ws else "offline"
-        try:
-            await websocket.send_text(json.dumps({"type": "VIEWER_IDENTITY", "viewer_id": viewer_id}))
-            await websocket.send_text(json.dumps({"type": "HOST_STATUS", "status": host_status}))
-            if room.host_capabilities is not None:
-                await websocket.send_text(json.dumps(room.host_capabilities))
-        except Exception:
-            pass
+        sender.enqueue_text(json.dumps({"type": "VIEWER_IDENTITY", "viewer_id": viewer_id}))
+        sender.enqueue_text(json.dumps({"type": "HOST_STATUS", "status": host_status}))
+        if room.host_capabilities is not None:
+            sender.enqueue_text(json.dumps(room.host_capabilities))
+        sender.start()
 
         # Thông báo có người kết nối kèm viewer_id cho Host Agent
         if room.host_ws:
@@ -115,13 +195,16 @@ class ConnectionManager:
         return viewer_id
 
     async def _remove_viewer_and_notify(self, device_id: str, viewer_id: str):
-        """Gỡ viewer khỏi phòng và luôn báo VIEWER_STATUS (left) cho Host để dọn tài nguyên"""
+        """Gỡ viewer khỏi phòng, dừng sender task và báo VIEWER_STATUS (left) cho Host để dọn tài nguyên"""
         room = self.rooms.get(device_id)
         if not room or viewer_id not in room.viewers:
             return
 
         room.viewers.pop(viewer_id, None)
         room.viewer_modes.pop(viewer_id, None)
+        sender = room.viewer_senders.pop(viewer_id, None)
+        if sender is not None:
+            sender.stop()
         logger.info(f"[VIEWER_DISCONNECTED] Viewer {viewer_id} left device {device_id}. Remaining: {len(room.viewers)}")
 
         if room.host_ws:
@@ -156,50 +239,31 @@ class ConnectionManager:
         room = self.rooms.get(device_id)
         if room and viewer_id in room.viewers and mode in ("webrtc", "websocket", "connecting"):
             room.viewer_modes[viewer_id] = mode
+            if mode == "webrtc":
+                sender = room.viewer_senders.get(viewer_id)
+                if sender is not None:
+                    sender.clear_pending_frame()
 
     async def send_to_viewer(self, device_id: str, viewer_id: str, message: str) -> bool:
-        """Định tuyến gói tin Signaling 1-1 chính xác tới 1 Web Viewer theo viewer_id"""
+        """Định tuyến gói tin Signaling/PONG 1-1 ưu tiên cao tới 1 Web Viewer theo viewer_id"""
         room = self.rooms.get(device_id)
         if not room:
             return False
-        viewer_ws = room.viewers.get(viewer_id)
-        if not viewer_ws:
+        sender = room.viewer_senders.get(viewer_id)
+        if not sender:
             return False
-
-        try:
-            await viewer_ws.send_text(message)
-            return True
-        except Exception as e:
-            logger.warning(f"Failed to send signaling to viewer {viewer_id} of {device_id}: {e}")
-            await self._remove_viewer_and_notify(device_id, viewer_id)
-            return False
+        sender.enqueue_text(message)
+        return True
 
     async def forward_binary_to_viewers(self, device_id: str, frame_bytes: bytes):
-        """Chuyển tiếp luồng byte ảnh JPEG từ Host sang các Viewers đang ở chế độ WebSocket TCP Fallback"""
+        """Đưa frame JPEG mới nhất vào khe dung lượng 1 của từng Viewer (non-blocking, tự bỏ frame cũ)"""
         room = self.rooms.get(device_id)
-        if not room or not room.viewers:
+        if not room or not room.viewer_senders:
             return
 
-        targets = [
-            (vid, ws)
-            for vid, ws in list(room.viewers.items())
-            if room.viewer_modes.get(vid) != "webrtc"
-        ]
-        if not targets:
-            return
-
-        async def _send_one(vid: str, viewer: WebSocket):
-            try:
-                await asyncio.wait_for(viewer.send_bytes(frame_bytes), timeout=2.0)
-                return None
-            except Exception as e:
-                logger.warning(f"Failed to forward binary to viewer {vid} of {device_id}: {e}")
-                return vid
-
-        dead_viewer_ids = await asyncio.gather(*[_send_one(vid, ws) for vid, ws in targets])
-        for vid in dead_viewer_ids:
-            if vid:
-                await self._remove_viewer_and_notify(device_id, vid)
+        for vid, sender in list(room.viewer_senders.items()):
+            if room.viewer_modes.get(vid) != "webrtc":
+                sender.enqueue_frame(frame_bytes)
 
     async def forward_control_to_host(self, device_id: str, event_json_str: str):
         """Chuyển tiếp lệnh điều khiển hoặc gói Signaling từ Web Viewer về cho Host Agent"""
@@ -213,16 +277,13 @@ class ConnectionManager:
             logger.warning(f"Failed to forward control to host {device_id}: {e}")
 
     async def broadcast_to_viewers(self, device_id: str, message: str):
-        """Gửi thông điệp dạng JSON/Text đến toàn bộ Viewer của phòng"""
+        """Gửi thông điệp dạng JSON/Text ưu tiên cao đến toàn bộ Viewer của phòng"""
         room = self.rooms.get(device_id)
         if not room:
             return
 
-        for vid, viewer in list(room.viewers.items()):
-            try:
-                await viewer.send_text(message)
-            except Exception:
-                await self._remove_viewer_and_notify(device_id, vid)
+        for sender in list(room.viewer_senders.values()):
+            sender.enqueue_text(message)
 
     def is_host_online(self, device_id: str) -> bool:
         room = self.rooms.get(device_id)

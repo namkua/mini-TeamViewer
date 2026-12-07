@@ -84,24 +84,25 @@ class ScreenCapturer:
             self.is_mock = True
             return self._build_mock_image()
 
-    def capture_jpeg_bytes(self) -> bytes:
-        """Chụp màn hình và trả về chuỗi byte nhị phân định dạng JPEG (cho WebSocket Fallback)"""
+    def capture_jpeg_if_changed(self, force: bool = False) -> tuple[bytes, bool]:
+        """Chụp màn hình và trả về (jpeg_bytes, changed).
+        Khi màn hình đứng yên (raw bytes không đổi) và force=False, trả về (last_jpeg, False)
+        để Agent bỏ qua gửi mạng nhằm tránh nghẽn TCP và giữ Ping thấp."""
         if self.is_mock:
-            return self._generate_mock_frame()
+            return self._generate_mock_frame(), True
 
         try:
             sct = self._get_sct()
             if sct is None or self.monitor is None:
-                return self._generate_mock_frame()
+                return self._generate_mock_frame(), True
 
             # 1. Chụp màn hình bằng mss (siêu nhanh)
             sct_img = sct.grab(self.monitor)
 
             with self._jpeg_lock:
                 # Kiểm tra nếu màn hình đứng yên (không thay đổi pixel)
-                # Tái sử dụng frame JPEG trước đó ngay lập tức (chỉ tốn ~0.5ms so với ~25ms nén lại)
-                if self.last_raw == sct_img.raw and self.last_jpeg is not None:
-                    return self.last_jpeg
+                if not force and self.last_raw == sct_img.raw and self.last_jpeg is not None:
+                    return self.last_jpeg, False
 
                 quality = self.quality
                 max_w = self.max_width
@@ -120,12 +121,17 @@ class ScreenCapturer:
                 img.save(self._buffer, format="JPEG", quality=quality, optimize=False)
                 self.last_raw = sct_img.raw
                 self.last_jpeg = self._buffer.getvalue()
-                return self.last_jpeg
+                return self.last_jpeg, True
 
         except Exception as e:
             logger.error(f"Error capturing real screen: {e}. Switching to mock.")
             self.is_mock = True
-            return self._generate_mock_frame()
+            return self._generate_mock_frame(), True
+
+    def capture_jpeg_bytes(self) -> bytes:
+        """Chụp màn hình và trả về chuỗi byte nhị phân định dạng JPEG (cho WebSocket Fallback)"""
+        jpeg_bytes, _ = self.capture_jpeg_if_changed(force=False)
+        return jpeg_bytes
 
     def _build_mock_image(self) -> Image.Image:
         """Tạo khung hình PIL RGB mô phỏng khi test trên máy không có GUI"""

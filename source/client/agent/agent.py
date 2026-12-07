@@ -74,6 +74,7 @@ class DesktopAgent:
         self.viewer_modes: dict[str, str] = {}
         self._offer_tasks: dict[str, asyncio.Task] = {}
         self._ws_stream_event: asyncio.Event | None = None
+        self._force_ws_keyframe = False
 
         self.webrtc_manager: WebRTCManager | None = None
         if self.webrtc_supported:
@@ -150,6 +151,7 @@ class DesktopAgent:
         if new_fps:
             self.target_fps = max(5, min(int(new_fps), 60))
         self.capturer.update_quality_config(quality=new_quality, scale=new_scale)
+        self._force_ws_keyframe = True
 
     def stop(self):
         """Dừng Agent và đóng WebSocket nếu còn mở"""
@@ -239,6 +241,15 @@ class DesktopAgent:
                     self.current_ws = ws
                     self.viewer_modes.clear()
                     self._ws_stream_event.clear()
+                    self._force_ws_keyframe = True
+
+                    # Bật TCP_NODELAY để các gói nhỏ (PONG, chuột/phím) đi ngay không bị trễ Nagle
+                    try:
+                        sock = ws.transport.get_extra_info("socket") if getattr(ws, "transport", None) else None
+                        if sock is not None:
+                            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
 
                     # Thông báo năng lực WebRTC của Host cho Server cache & Viewers
                     await ws.send(json.dumps(self._build_capabilities_payload()))
@@ -281,37 +292,47 @@ class DesktopAgent:
                 await asyncio.sleep(3)
 
     async def _send_screen_loop(self, ws):
-        """Vòng lặp pipeline JPEG qua WebSocket (tự động tạm nghỉ khi đang stream WebRTC P2P)"""
+        """Vòng lặp pipeline JPEG qua WebSocket (bỏ gửi frame trùng khi màn hình đứng yên để giữ Ping thấp)"""
         loop = asyncio.get_running_loop()
+        idle_keepalive_interval = 1.5  # Gửi tối thiểu 1 frame giữ trạng thái mỗi 1.5s khi đứng yên
 
         while True:
             if not self._ws_stream_event.is_set():
                 await self._ws_stream_event.wait()
                 continue
 
-            next_frame_fut = loop.run_in_executor(None, self.capturer.capture_jpeg_bytes)
+            self._force_ws_keyframe = True
+            last_sent_ts = 0.0
+            next_frame_fut = loop.run_in_executor(None, self.capturer.capture_jpeg_if_changed)
 
             while self._ws_stream_event.is_set():
-                start_time = time.time()
+                start_time = time.monotonic()
 
                 # 1. Chờ frame đang chụp hoàn tất (không block asyncio event loop)
-                jpeg_bytes = await next_frame_fut
+                jpeg_bytes, changed = await next_frame_fut
 
                 if not self._ws_stream_event.is_set():
                     break
 
                 # 2. Bắt đầu chụp frame tiếp theo ngay trên thread khác song song với lúc gửi socket
-                next_frame_fut = loop.run_in_executor(None, self.capturer.capture_jpeg_bytes)
+                next_frame_fut = loop.run_in_executor(None, self.capturer.capture_jpeg_if_changed)
 
-                # 3. Gửi binary frame trực tiếp qua WebSocket
-                try:
-                    await ws.send(jpeg_bytes)
-                except Exception as e:
-                    logger.debug(f"Failed to send frame: {e}")
-                    return
+                # 3. Chỉ gửi qua mạng khi màn hình có thay đổi, có yêu cầu force keyframe, hoặc quá 1.5s keepalive
+                now = time.monotonic()
+                force_send = self._force_ws_keyframe
+                if force_send:
+                    self._force_ws_keyframe = False
+
+                if changed or force_send or (now - last_sent_ts >= idle_keepalive_interval):
+                    try:
+                        await ws.send(jpeg_bytes)
+                        last_sent_ts = now
+                    except Exception as e:
+                        logger.debug(f"Failed to send frame: {e}")
+                        return
 
                 # 4. Điều tiết FPS ổn định
-                elapsed = time.time() - start_time
+                elapsed = time.monotonic() - start_time
                 sleep_duration = max(0.001, (1.0 / self.target_fps) - elapsed)
                 await asyncio.sleep(sleep_duration)
 
@@ -386,6 +407,8 @@ class DesktopAgent:
                     connected = data.get("connected", False)
                     if viewer_id and event == "joined":
                         self.viewer_modes[viewer_id] = "connecting" if self.webrtc_supported else "websocket"
+                        if not self.webrtc_supported:
+                            self._force_ws_keyframe = True
                         await ws.send(json.dumps(self._build_capabilities_payload(viewer_id=viewer_id)))
                     elif viewer_id and event == "left":
                         self._cancel_offer_task(viewer_id)
@@ -404,6 +427,7 @@ class DesktopAgent:
                     if mode == "websocket":
                         self._cancel_offer_task(vid)
                         self.viewer_modes[vid] = "websocket"
+                        self._force_ws_keyframe = True
                         if self.webrtc_manager:
                             await self.webrtc_manager.close_peer(vid)
                     elif mode == "webrtc" and self.webrtc_supported:
@@ -426,7 +450,11 @@ class DesktopAgent:
                     vid = viewer_id or "default"
                     if vid not in self.viewer_modes:
                         self.viewer_modes[vid] = "connecting" if self.webrtc_supported else "websocket"
+                        if not self.webrtc_supported:
+                            self._force_ws_keyframe = True
                         self._sync_ws_stream_event()
+                    elif self.viewer_modes[vid] == "websocket":
+                        self._force_ws_keyframe = True
                     self._update_sharing_gui_status()
 
                 else:
