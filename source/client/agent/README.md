@@ -2,10 +2,14 @@
 
 ## Vai trò
 Host Agent là chương trình chạy trên máy tính cần chia sẻ màn hình và cho phép điều khiển từ xa:
-1. **Chụp màn hình:** Sử dụng thư viện `mss` chụp desktop với tốc độ khung hình cao (25 - 60 FPS).
-2. **Nén hình ảnh:** Sử dụng `Pillow` nén trực tiếp trong bộ nhớ RAM thành luồng byte JPEG.
-3. **Truyền Socket:** Kết nối WebSocket đến Relay Server để gửi mảng byte nhị phân liên tục.
-4. **Nhận lệnh & Điều khiển:** Lắng nghe các gói tin JSON điều khiển chuột (`MOUSE_MOVE`, `MOUSE_CLICK`, `MOUSE_SCROLL`) và bàn phím (`KEY_EVENT`) từ Web để kích hoạt sự kiện phần cứng bằng `pynput`.
+1. **Chụp màn hình (`screen_capture.py`):** Sử dụng thư viện `mss` chụp desktop tốc độ cao và `Pillow` resize/nén JPEG trong RAM.
+2. **Truyền tải Hybrid (`agent.py` & `webrtc_peer.py`):**
+   - **WebRTC P2P (Mặc định khi có `aiortc` & `av`):** Đẩy khung hình qua `ScreenVideoTrack` (VP8/H.264) và nhận lệnh điều khiển qua 2 DataChannel (`mouse`, `control`).
+   - **WebSocket Relay (Fallback):** Gửi luồng byte JPEG nhị phân lên Relay Server khi có Viewer sử dụng chế độ WebSocket hoặc khi WebRTC bị chặn/tắt bằng `--no-webrtc`.
+3. **Điều khiển & Local Input Priority (`input_handler.py`):**
+   - Lắng nghe gói tin JSON (`MOUSE_MOVE`, `MOUSE_CLICK`, `MOUSE_SCROLL`, `KEY_EVENT`) và thực thi bằng `pynput`.
+   - Hỗ trợ ưu tiên người ngồi máy thật (khóa điều khiển từ xa 2.0s khi có thao tác vật lý). Trên Windows, sử dụng `win32_event_filter` kiểm tra cờ `LLKHF_INJECTED` / `LLMHF_INJECTED` từ hệ điều hành để phân biệt chính xác thao tác thật và phím/chuột gõ nhanh từ xa.
+4. **Giao diện Tkinter (`gui.py`):** Hiển thị Device ID 6 số, mã PIN ngẫu nhiên, nút sao chép, nút đổi PIN và trạng thái kết nối (sử dụng hàng đợi `queue.Queue` an toàn đa luồng khi thu nhỏ cửa sổ).
 
 ## Hướng dẫn chạy
 
@@ -15,16 +19,23 @@ python3 -m venv venv
 source venv/bin/activate # Hoặc venv\Scripts\activate trên Windows
 pip install -r requirements.txt
 ```
+*(Nếu không cần WebRTC P2P hoặc gặp lỗi biên dịch `av`/`aiortc`, Agent vẫn chạy bình thường ở chế độ WebSocket Relay với `websockets`, `mss`, `pillow`, `pynput`, `requests`.)*
 
 ### 2. Khởi chạy
 ```bash
-# Chạy với cấu hình mặc định (kết nối tới localhost:8000, PIN: 123456)
+# Chạy với cấu hình mặc định trong config.py (tự sinh Device ID & mã PIN ngẫu nhiên 6 số)
 python agent.py
 
-# Hoặc chỉ định rõ Server và mã PIN riêng
+# Chỉ định rõ Server (VD: cùng mạng Wi-Fi/LAN hoặc localhost) và mã PIN riêng
 python agent.py --server http://192.168.1.15:8000 --ws ws://192.168.1.15:8000 --pin 654321
 
-# Chạy chế độ Mock Screen (cho máy không có màn hình thật hoặc CI/CD)
+# Chạy chế độ terminal không bật giao diện đồ họa
+python agent.py --no-gui
+
+# Chỉ dùng WebSocket Relay (tắt WebRTC P2P)
+python agent.py --no-webrtc
+
+# Chạy chế độ Mock Screen (cho máy không có màn hình thật hoặc Docker)
 python agent.py --mock
 ```
 
